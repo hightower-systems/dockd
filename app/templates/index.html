@@ -987,7 +987,9 @@
 
                     const sm = shipMethod.toLowerCase();
                     if (sm.includes('pick up') || sm.includes('pickup') || sm.includes('will call')) showPickupModal();
-                    else if (AMAZON_METHODS.includes(sm)) { showAmazonCarrierModal(shipMethod); }
+                    // 2-day orders (Amazon Prime / Expedited) keep their carrier:
+                    // no USPS/UPS picker, which would print a ground label.
+                    else if (AMAZON_METHODS.includes(sm) && !isTwoDayMethod(sm)) { showAmazonCarrierModal(shipMethod); }
                     else if (currentOrderTotal >= HIGH_VALUE_THRESHOLD && !sm.includes('fedex') && !sm.includes('ups') && (sm.includes('usps') || sm.includes('ground advantage') || sm.includes('priority') || sm.includes('first class'))) {
                         showHighValueModal(currentOrderTotal);
                     }
@@ -1197,6 +1199,12 @@
             }
             log(`Shipping with ${pendingShipPayload.carrier_override}...`);
             doShipRequest(pendingShipPayload);
+        }
+
+        function isTwoDayMethod(sm) {
+            // Mirrors ShipRushClient.is_two_day_method on the server.
+            return (sm.includes('fedex') && (sm.includes('2day') || sm.includes('2 day') || sm.includes('second day')))
+                || sm.includes('2nd day') || sm.includes('second day');
         }
 
         function showAmazonCarrierModal(methodName) {
