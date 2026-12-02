@@ -111,8 +111,24 @@ class ShipRushClient:
         ns_method = ns_method_raw.lower()
         logger.info("Shipping method detected: '%s'", ns_method_raw)
 
-        carrier_id, account_key, service_code, is_one_rate = \
-            self._resolve_carrier(ns_method, carrier_override)
+        slot, resolved = self._resolve_slot(ns_method, carrier_override)
+        if self.is_two_day_method(ns_method) and slot not in self.TWO_DAY_SLOTS:
+            # Never quietly downgrade a 2-day order (Amazon Prime /
+            # Expedited) to a ground label: Amazon pulls Prime when
+            # 2-day orders arrive late.
+            logger.warning(
+                "2-day order %s resolved to %s; refusing slower label",
+                order_num, slot or 'fallback',
+            )
+            return {
+                'status': 'error',
+                'message': (
+                    "2-day order: no 2-day service is set up for this carrier "
+                    "in Settings. Ship it FedEx 2Day or add the service. "
+                    "Dockd won't make a slower label."
+                ),
+            }
+        carrier_id, account_key, service_code, is_one_rate = resolved
 
         selected_guid = self._accounts().get(account_key, '')
         shipping_account_block = ''
@@ -323,12 +339,37 @@ class ShipRushClient:
     # the safe shape under empty / under-configured settings.
     _RESOLVE_FALLBACK = ('1', 'UPS', '03', False)
 
+    # Slots that still deliver in 2 days or faster. A 2-day order may
+    # only resolve to one of these; anything else is a downgrade.
+    # USPS_PRIORITY is allowed so a PO-box address (FedEx/UPS can't
+    # deliver) can still go Priority Mail instead of Ground Advantage.
+    TWO_DAY_SLOTS = frozenset({
+        'FEDEX_2DAY', 'FEDEX_ONE_RATE', 'FEDEX_OVERNIGHT',
+        'UPS_2ND_DAY', 'UPS_NEXT_DAY', 'USPS_PRIORITY',
+    })
+
+    @staticmethod
+    def is_two_day_method(ns_method):
+        """True when the order's ship method promises 2-day delivery
+        (e.g. 'FedEx 2 Day' for Amazon Prime / Expedited / Second Day,
+        'UPS 2nd Day Air')."""
+        m = (ns_method or '').lower()
+        if 'fedex' in m and ('2day' in m or '2 day' in m or 'second day' in m):
+            return True
+        return '2nd day' in m or 'second day' in m
+
     def _resolve_carrier(self, ns_method, carrier_override):
         """Pick a row from `shiprush_services` based on override or
         ship-method substring matching. Always returns a 4-tuple
         (carrier_id, account_key, service_code, is_one_rate); falls
         back to `_RESOLVE_FALLBACK` when no slot matches so the
         caller never has to handle `None`."""
+        return self._resolve_slot(ns_method, carrier_override)[1]
+
+    def _resolve_slot(self, ns_method, carrier_override):
+        """Like `_resolve_carrier` but also returns the slot name that
+        matched: (slot_or_None, 4-tuple). slot is None when the
+        hardcoded fallback was used."""
         services = self._services()
 
         def row(slot):
@@ -346,17 +387,24 @@ class ShipRushClient:
             for slot in slots:
                 got = row(slot)
                 if got is not None:
-                    return got
-            return self._RESOLVE_FALLBACK
+                    return slot, got
+            return None, self._RESOLVE_FALLBACK
 
+        method = (ns_method or '').lower()
+        two_day = self.is_two_day_method(method)
+
+        # Operator carrier switch on a 2-day order keeps the 2-day
+        # promise: UPS -> UPS 2nd Day Air, USPS -> Priority Mail.
         if carrier_override == 'UPS':
+            if two_day:
+                return _resolve_or_fallback('UPS_2ND_DAY', 'UPS_GROUND')
             return _resolve_or_fallback('UPS_GROUND')
         if carrier_override == 'USPS':
+            if two_day:
+                return _resolve_or_fallback('USPS_PRIORITY', 'USPS_GROUND_ADV')
             return _resolve_or_fallback('USPS_GROUND_ADV')
         if carrier_override == 'FEDEX_ONE_RATE_2DAY':
             return _resolve_or_fallback('FEDEX_ONE_RATE')
-
-        method = (ns_method or '').lower()
 
         if 'usps' in method or 'post' in method or 'media' in method:
             if 'priority' in method:
@@ -370,8 +418,10 @@ class ShipRushClient:
             return _resolve_or_fallback('USPS_GROUND_ADV', 'UPS_GROUND')
 
         if 'fedex' in method:
-            if '2day' in method or '2 day' in method or 'second day' in method:
-                return _resolve_or_fallback('FEDEX_2DAY', 'FEDEX_GROUND')
+            if two_day:
+                # FedEx One Rate 2Day is still 2-day; Ground is not
+                # (generate_label refuses that fallback for 2-day).
+                return _resolve_or_fallback('FEDEX_2DAY', 'FEDEX_ONE_RATE', 'FEDEX_GROUND')
             if 'overnight' in method:
                 return _resolve_or_fallback('FEDEX_OVERNIGHT', 'FEDEX_GROUND')
             if 'one rate' in method or 'onerate' in method:
